@@ -7,6 +7,13 @@ description: >
   RDS 有 Reserved Instance（RIFee 月初一次性 + DiscountedUsage），
   EC2 有 Savings Plan，全账单 EDP 折扣，Business Support。
 
+# 多 region 分摊（可省略 = 全部 us-east-1；CLI --regions 可覆盖）。
+# 非 us-east-1 的 usage_type 自动加区域前缀（如 APN1-BoxUsage:m5.xlarge）并应用区域价差。
+regions:
+  - { code: us-east-1,      weight: 0.55 }
+  - { code: ap-northeast-1, weight: 0.25 }
+  - { code: eu-west-1,      weight: 0.20 }
+
 service_mix:
   - product_code: AmazonEC2
     weight: 0.46

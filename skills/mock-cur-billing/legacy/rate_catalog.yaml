@@ -244,3 +244,96 @@ rates:
     ri_eligible: false
     edp_eligible: true
     description: "$0.01 per VPC Endpoint hour in US East (Northern Virginia)"
+  # ---------------- Bedrock / AI（data_ai 场景） ----------------
+  "AmazonBedrock::USE1-InputTokenCount-ClaudeSonnet":
+    on_demand_rate: 0.0000030000
+    pricing_unit: Tokens
+    product_name: "Claude Sonnet (Amazon Bedrock Edition)"
+    operation: "InvokeModel"
+    region: us-east-1
+    servicecode: AmazonBedrock
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: false
+    description: "$0.003 per 1K input tokens - Claude Sonnet"
+  "AmazonBedrock::USE1-OutputTokenCount-ClaudeSonnet":
+    on_demand_rate: 0.0000150000
+    pricing_unit: Tokens
+    product_name: "Claude Sonnet (Amazon Bedrock Edition)"
+    operation: "InvokeModel"
+    region: us-east-1
+    servicecode: AmazonBedrock
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: false
+    description: "$0.015 per 1K output tokens - Claude Sonnet"
+  "AmazonBedrock::USE1-InputTokenCount-NovaPro":
+    on_demand_rate: 0.0000008000
+    pricing_unit: Tokens
+    product_name: "Amazon Bedrock"
+    operation: "InvokeModel"
+    region: us-east-1
+    servicecode: AmazonBedrock
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.0008 per 1K input tokens - Amazon Nova Pro"
+  "AmazonSageMaker::Notebk:ml.t3.xlarge":
+    on_demand_rate: 0.2000000000
+    pricing_unit: Hrs
+    product_name: "Amazon SageMaker"
+    operation: "RunInstance"
+    region: us-east-1
+    servicecode: AmazonSageMaker
+    sp_eligible: true
+    ri_eligible: false
+    edp_eligible: true
+    instance_type: ml.t3.xlarge
+    description: "$0.20 per ml.t3.xlarge notebook instance hour"
+  "AmazonSageMaker::Host:ml.g5.xlarge":
+    on_demand_rate: 1.4080000000
+    pricing_unit: Hrs
+    product_name: "Amazon SageMaker"
+    operation: "RunInstance"
+    region: us-east-1
+    servicecode: AmazonSageMaker
+    sp_eligible: true
+    ri_eligible: false
+    edp_eligible: true
+    instance_type: ml.g5.xlarge
+    description: "$1.408 per ml.g5.xlarge hosting instance hour"
+  "ElasticMapReduce::BoxUsage:m5.xlarge":
+    on_demand_rate: 0.0480000000
+    pricing_unit: Hrs
+    product_name: "Amazon Elastic MapReduce"
+    operation: "RunJobFlow"
+    region: us-east-1
+    servicecode: ElasticMapReduce
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    instance_type: m5.xlarge
+    description: "$0.048 per hour for EMR m5.xlarge"
+  "AmazonRedshift::Node:ra3.xlplus":
+    on_demand_rate: 1.0860000000
+    pricing_unit: Hrs
+    product_name: "Amazon Redshift"
+    operation: "RunComputeNode"
+    region: us-east-1
+    servicecode: AmazonRedshift
+    sp_eligible: false
+    ri_eligible: true
+    edp_eligible: true
+    instance_type: ra3.xlplus
+    description: "$1.086 per ra3.xlplus node hour (or partial hour)"
+  "AWSGlue::ETL-DPU-Hour":
+    on_demand_rate: 0.4400000000
+    pricing_unit: DPU-Hour
+    product_name: "AWS Glue"
+    operation: "Jobrun"
+    region: us-east-1
+    servicecode: AWSGlue
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.44 per Data Processing Unit-Hour for Apache Spark ETL job"

@@ -1,0 +1,71 @@
+# 场景：企业 IT + Marketplace 订阅 + Credit 抵扣
+# 特征：在 enterprise_it 骨架上叠加 AWS Marketplace 月费订阅
+#       （bill_billing_entity='AWS Marketplace'，独立 invoice）与月中 credit 到账。
+#       Marketplace 与 Credit 金额都在 --target 之外。
+name: marketplace_credit
+display_name: "企业 IT + Marketplace / Credit"
+description: >
+  EC2+RDS+S3 企业骨架，叠加 Marketplace 订阅（监控/安全/数据库类第三方软件）
+  与 AWS credit 抵扣，覆盖 net vs gross、billing entity 拆分的分析场景。
+
+service_mix:
+  - product_code: AmazonEC2
+    weight: 0.48
+    usage_types:
+      - { usage_type: "BoxUsage:m5.xlarge",  weight: 0.45, temporal: flat }
+      - { usage_type: "BoxUsage:r5.2xlarge", weight: 0.30, temporal: flat }
+      - { usage_type: "EBS:VolumeUsage.gp3", weight: 0.17, temporal: flat }
+      - { usage_type: "NatGateway-Hours",    weight: 0.08, temporal: flat }
+  - product_code: AmazonRDS
+    weight: 0.30
+    usage_types:
+      - { usage_type: "InstanceUsage:db.r5.xlarge", weight: 0.75, temporal: flat }
+      - { usage_type: "RDS:GP2-Storage",            weight: 0.25, temporal: growth }
+  - product_code: AmazonS3
+    weight: 0.14
+    usage_types:
+      - { usage_type: "TimedStorage-ByteHrs", weight: 0.80, temporal: growth }
+      - { usage_type: "Requests-Tier1",       weight: 0.20, temporal: flat }
+  - product_code: AmazonCloudWatch
+    weight: 0.08
+    usage_types:
+      - { usage_type: "CW:MetricMonitorUsage", weight: 1.0, temporal: flat }
+
+commitments:
+  savings_plans:
+    enabled: true
+    coverage: 0.35
+    discount_vs_ondemand: 0.28
+  reserved_instances:
+    enabled: true
+    coverage: 0.55
+    effective_discount: 0.32
+    upfront_ratio: 0.5
+
+discounts:
+  edp:
+    enabled: true
+    rate: 0.07
+
+support:
+  plan: Business
+
+tax:
+  enabled: false
+
+# Marketplace 月费订阅（billing_day = 每月扣费日；金额在 --target 之外）
+marketplace:
+  subscriptions:
+    - { name: "Monitoring Suite Pro",     vendor: "ObservCo, Inc.",   monthly_fee: 1800, billing_day: 1,  product_code: "obsv-monitoring-suite" }
+    - { name: "Managed NoSQL Cluster",    vendor: "DataStack Ltd.",   monthly_fee: 650,  billing_day: 1,  product_code: "datastack-nosql" }
+    - { name: "Network Security Rules",   vendor: "SecureNet Corp.",  monthly_fee: 320,  billing_day: 15, product_code: "securenet-waf-rules" }
+
+# 每月固定 credit（day = 到账日；金额为正数，生成时取负）
+credits:
+  - { day: 10, amount: 5000, product_code: "AmazonEC2", description: "AWS Promotional Credit" }
+
+accounts:
+  linked_accounts:
+    - { id_suffix: 1, weight: 0.45, env_tag: prod }
+    - { id_suffix: 2, weight: 0.30, env_tag: prod }
+    - { id_suffix: 3, weight: 0.25, env_tag: staging }

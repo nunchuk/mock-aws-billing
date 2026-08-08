@@ -1,0 +1,66 @@
+# 场景：数据 / AI 平台型
+# 特征：Bedrock 推理占大头（含 marketplace 模型），SageMaker/EMR/Redshift/Glue 数据管线，
+#       工作日推理高峰；SP 覆盖 SageMaker，Redshift 有 RI。
+name: data_ai
+display_name: "数据 / AI 平台型"
+description: >
+  Bedrock（native + marketplace 模型）+ SageMaker + EMR + Redshift + S3 + Glue。
+  AI 推理费用占比高、波动大；SP 覆盖 SageMaker compute，Redshift RI。
+
+service_mix:
+  - product_code: AmazonBedrock
+    weight: 0.34
+    usage_types:
+      - { usage_type: "USE1-InputTokenCount-ClaudeSonnet",  weight: 0.30, temporal: batch_ai }
+      - { usage_type: "USE1-OutputTokenCount-ClaudeSonnet", weight: 0.50, temporal: batch_ai }
+      - { usage_type: "USE1-InputTokenCount-NovaPro",       weight: 0.20, temporal: batch_ai }
+  - product_code: AmazonSageMaker
+    weight: 0.22
+    usage_types:
+      - { usage_type: "Host:ml.g5.xlarge",   weight: 0.75, temporal: flat }
+      - { usage_type: "Notebk:ml.t3.xlarge", weight: 0.25, temporal: batch_ai }
+  - product_code: AmazonRedshift
+    weight: 0.16
+    usage_types:
+      - { usage_type: "Node:ra3.xlplus", weight: 1.0, temporal: flat }
+  - product_code: ElasticMapReduce
+    weight: 0.10
+    usage_types:
+      - { usage_type: "BoxUsage:m5.xlarge", weight: 1.0, temporal: batch_ai }
+  - product_code: AmazonS3
+    weight: 0.12
+    usage_types:
+      - { usage_type: "TimedStorage-ByteHrs", weight: 0.70, temporal: growth }
+      - { usage_type: "Requests-Tier2",       weight: 0.30, temporal: batch_ai }
+  - product_code: AWSGlue
+    weight: 0.06
+    usage_types:
+      - { usage_type: "ETL-DPU-Hour", weight: 1.0, temporal: batch_ai }
+
+commitments:
+  savings_plans:
+    enabled: true
+    coverage: 0.30              # SageMaker SP
+    discount_vs_ondemand: 0.24
+  reserved_instances:
+    enabled: true
+    coverage: 0.50              # Redshift RI
+    effective_discount: 0.30
+    upfront_ratio: 0.5
+
+discounts:
+  edp:
+    enabled: true
+    rate: 0.05
+
+support:
+  plan: Business
+
+tax:
+  enabled: false
+
+accounts:
+  linked_accounts:
+    - { id_suffix: 1, weight: 0.60, env_tag: prod }
+    - { id_suffix: 2, weight: 0.25, env_tag: staging }
+    - { id_suffix: 3, weight: 0.15, env_tag: dev }

@@ -1,0 +1,24 @@
+# 事件注入示例：--events events.yaml
+# 所有事件金额都叠加在 --target 之外（target 只约束基线用量）。
+events:
+  # EC2 在 5/14 当天用量放大 3 倍（多出来的 2 倍走纯 OD——突发超出承诺范围，
+  # 适合练 drill-down / 异常检测）
+  - type: spike
+    date: "2024-05-14"
+    product_code: AmazonEC2
+    factor: 3.0
+
+  # 5/20 上线 Bedrock 新服务，7 天线性爬坡到满负荷（满负荷月费 $12,000）
+  - type: new_service
+    start: "2024-05-20"
+    product_code: AmazonBedrock
+    usage_type: "USE1-OutputTokenCount-ClaudeSonnet"
+    monthly_cost_at_full: 12000
+    ramp_days: 7
+
+  # 6/05 一笔一次性 credit 到账
+  - type: credit
+    date: "2024-06-05"
+    amount: 8000
+    product_code: AmazonEC2
+    description: "AWS Migration Acceleration Program Credit"
