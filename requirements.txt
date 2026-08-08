@@ -1,0 +1,8 @@
+# runtime deps for the mock CUR generator
+pyarrow>=15
+
+# scenario / rate catalog config parsing
+pyyaml>=6
+
+# optional: DuckDB for --validate (SQL checks against generated Parquet)
+duckdb>=1.0

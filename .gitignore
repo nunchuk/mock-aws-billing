@@ -1,0 +1,26 @@
+# --- local-only: never publish to GitHub ---
+# raw customer data + desensitized deliverables (local use only)
+_raw/
+deliverable/
+# local-only tooling (desensitization etc.)
+local/
+# local change log (not part of the public project)
+CHANGELOG.md
+# Claude Code local config (symlink into skills/)
+.claude/
+
+# --- generated output ---
+out/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- macOS ---
+.DS_Store
+
+# --- misc ---
+*.log
+build.log
