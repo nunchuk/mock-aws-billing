@@ -51,8 +51,19 @@ Upload to S3 (`aws s3 sync ./out s3://<bucket>/cur-mock/data/`), then create an 
 
 - `web_ecommerce` — traffic-driven web/e-commerce stack: EC2 + CloudFront + ALB + S3 + RDS + ElastiCache, weekday/weekend cycles, 40% SP coverage, EDP, Business Support
 - `enterprise_it` — steady-state enterprise stack: EC2 + EBS + RDS + VPC + CloudWatch, RDS RIs (one-time RIFee at the start of the month) + SP, EDP, Business Support
-- `data_ai` (planned) — Bedrock + SageMaker + EMR + Redshift
-- `marketplace_credit` (planned) — Marketplace subscriptions and credits on top of any scenario
+- `data_ai` — Bedrock (Claude/Nova model inference) + SageMaker + EMR + Redshift + Glue, volatile inference spend, SageMaker SP + Redshift RI
+- `marketplace_credit` — enterprise baseline plus AWS Marketplace subscriptions (separate billing entity/invoice) and monthly credits
+
+## Options beyond the basics
+
+- **Spend trend across months**: `--growth 5` (+5% MoM) or `--targets 100000,120000,95000`
+- **Partial last month**: `--through 2024-06-18` simulates a mid-month CUR (rolling in-month delivery)
+- **Anomaly injection**: `--events events.yaml` — `spike` (one-day usage burst billed as pure OD), `new_service` (ramp-up from a launch date), `credit` (one-off credit); see `legacy/events.example.yaml`
+- **Structure overrides**: `--accounts 8`, `--sp-coverage 0.5`, `--ri-coverage 0.6`, `--edp-rate 0.08`, `--no-commitments`, `--support enterprise`, `--exclude AmazonElastiCache`
+- **Multi-region**: `--regions "us-east-1:0.5,ap-northeast-1:0.3,eu-west-1:0.2"` (or a `regions:` block in the scenario) — usage types get real-CUR region prefixes (`APN1-BoxUsage:m5.xlarge`) and per-region rate multipliers
+- **Hourly granularity**: `--granularity hourly` (24x rows, hour-sliced `identity_time_interval`)
+
+Rates live in `legacy/rate_catalog.yaml` (us-east-1 baseline). When a service you need is missing, the skill's workflow is to look up the OD price (e.g. via the AWS Pricing MCP server) and commit it to the catalog — the generator itself stays offline and reproducible.
 
 ## What "realistic" means here
 
