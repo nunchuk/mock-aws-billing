@@ -6,6 +6,12 @@
     → usage_amount = cost / rate → line_item_type 后处理重标注（SP/RI/EDP/Fee）
     → 474 列宽行 → 分区 snappy parquet。
 
+金额口径：
+    --target 指每月 Usage 族（Usage/SavingsPlanCoveredUsage/DiscountedUsage/RIFee）
+    中 billing_entity='AWS' 部分的 unblended 合计，精确到 cent。
+    Marketplace 订阅、事件注入（spike/new_service）、Credit、Support Fee、
+    EdpDiscount 都是 target 之外的叠加项。
+
 用法：
     python3 generate_cur.py --scenario web_ecommerce --target 100000 \
         --start 2024-05 --end 2024-06 --payer 123456789012 --out ./out --seed 42
@@ -15,6 +21,7 @@ import argparse
 import calendar
 import hashlib
 import random
+import re
 import sys
 import uuid
 from datetime import datetime, timedelta
@@ -48,7 +55,7 @@ def distribute(budget: Decimal, weights: list[float]) -> list[Decimal]:
 
 
 # ---------------------------------------------------------------------------
-# temporal shapes：返回长度=天数的权重向量
+# temporal shapes（日粒度）：返回长度=天数的权重向量
 # ---------------------------------------------------------------------------
 
 
@@ -70,6 +77,16 @@ def shape_growth(days, first_dow, rng):
             for d in range(days)]
 
 
+def shape_batch_ai(days, first_dow, rng):
+    """工作日推理高峰、周末批处理低谷，波动比 web 流量大。"""
+    w = []
+    for d in range(days):
+        dow = (first_dow + d) % 7
+        base = 0.75 if dow >= 5 else 1.0
+        w.append(base * (1.0 + rng.uniform(-0.15, 0.15)))
+    return w
+
+
 def shape_month_start_spike(days, first_dow, rng):
     return [1.0] + [0.0] * (days - 1)
 
@@ -78,8 +95,61 @@ TEMPORAL = {
     "flat": shape_flat,
     "diurnal_web": shape_diurnal_web,
     "growth": shape_growth,
+    "batch_ai": shape_batch_ai,
     "month_start_spike": shape_month_start_spike,
 }
+
+# 小时粒度：日金额 → 24 小时的权重（按 temporal 类型选形态）
+HOURLY = {
+    # 白天高、凌晨低（本地时区视角的业务峰谷）
+    "peaked": [0.5] * 7 + [0.8] + [1.2] * 10 + [1.0] * 5 + [0.6],
+    "flat": [1.0] * 24,
+}
+HOURLY_BY_TEMPORAL = {"diurnal_web": "peaked", "batch_ai": "peaked"}
+
+
+# ---------------------------------------------------------------------------
+# region：多 region 分摊 + usage_type 前缀 + 区域价差
+# ---------------------------------------------------------------------------
+
+# 真实 CUR 惯例：us-east-1 的 usage_type 无前缀，其他 region 加区域码前缀。
+# mult = 相对 us-east-1 的近似价差系数（量级合理即可，同 rate 表的原则）。
+REGIONS = {
+    "us-east-1":      {"prefix": "",      "mult": "1.00", "location": "US East (N. Virginia)"},
+    "us-west-2":      {"prefix": "USW2-", "mult": "1.00", "location": "US West (Oregon)"},
+    "eu-west-1":      {"prefix": "EU-",   "mult": "1.06", "location": "EU (Ireland)"},
+    "ap-northeast-1": {"prefix": "APN1-", "mult": "1.25", "location": "Asia Pacific (Tokyo)"},
+    "ap-southeast-1": {"prefix": "APS1-", "mult": "1.20", "location": "Asia Pacific (Singapore)"},
+    "cn-north-1":     {"prefix": "CNN1-", "mult": "1.30", "location": "China (Beijing)"},
+}
+
+_RE_REGION_PREFIX = re.compile(r"^[A-Z]{2,4}\d?-")   # 已带区域前缀（USE1-/US-/APN1-…）不再二次加
+
+
+def regionalize(rinfo: dict, usage_type: str, region: str):
+    """把 us-east-1 基准 rate 条目派生为指定 region 的 (rinfo, rate, usage_type)。
+
+    已带区域前缀的 usage_type（如 Bedrock USE1-*、CloudFront US-*）视为
+    edge/绑定区域，不参与 region 分摊。
+    """
+    base_rate = Decimal(str(rinfo["on_demand_rate"]))
+    if region == rinfo.get("region") or _RE_REGION_PREFIX.match(usage_type):
+        return rinfo, base_rate, usage_type
+    spec = REGIONS[region]
+    r = dict(rinfo)
+    r["region"] = region
+    rate = (base_rate * Decimal(spec["mult"])).quantize(Decimal("0.0000000001"))
+    return r, rate, spec["prefix"] + usage_type
+
+
+def region_split(profile, opts) -> list[tuple[str, float]]:
+    """region 权重列表：--regions 覆盖 > 场景 regions 块 > 单 us-east-1。"""
+    if opts.regions_list:
+        return opts.regions_list
+    regs = profile.get("regions")
+    if regs:
+        return [(r["code"], r["weight"]) for r in regs]
+    return [("us-east-1", 1.0)]
 
 
 # ---------------------------------------------------------------------------
@@ -88,12 +158,13 @@ TEMPORAL = {
 
 
 class Item:
-    __slots__ = ("day", "type", "product_code", "usage_type", "usage_amount",
+    __slots__ = ("day", "hour", "type", "product_code", "usage_type", "usage_amount",
                  "rate", "cost", "account", "rate_info", "extras")
 
     def __init__(self, day, type_, product_code, usage_type, usage_amount,
-                 rate, cost, account, rate_info, extras=None):
+                 rate, cost, account, rate_info, extras=None, hour=None):
         self.day = day
+        self.hour = hour                       # None = 日级行
         self.type = type_
         self.product_code = product_code
         self.usage_type = usage_type
@@ -115,19 +186,36 @@ def month_days(ym: str):
     return y, m, calendar.monthrange(y, m)[1], datetime(y, m, 1).weekday()
 
 
-def linked_account_ids(payer: str, profile: dict) -> list[tuple[str, float, str]]:
-    """linked account id 由 payer 派生（payer 尾数递增），保证与 payer 同族且稳定。"""
-    out = []
+def build_accounts(payer: str, profile: dict, n_override: int | None) -> list[tuple[str, float, str]]:
+    """linked account 列表 (id, weight, env)。--accounts N 覆盖场景默认拓扑。"""
     base = int(payer)
-    for la in profile["accounts"]["linked_accounts"]:
-        out.append((f"{(base + la['id_suffix']) % 10**12:012d}", la["weight"], la["env_tag"]))
-    return out
+    if n_override:
+        out = []
+        for i in range(n_override):
+            w = 0.72 ** i                       # 权重递减：少数账号占大头（真实组织形态）
+            env = "prod" if i < max(1, round(n_override * 0.4)) else \
+                  "staging" if i < max(2, round(n_override * 0.7)) else "dev"
+            out.append((f"{(base + i + 1) % 10**12:012d}", w, env))
+        return out
+    return [(f"{(base + la['id_suffix']) % 10**12:012d}", la["weight"], la["env_tag"])
+            for la in profile["accounts"]["linked_accounts"]]
 
 
-def generate_month(profile, rates, target: Decimal, ym: str, payer: str, seed: int):
+def split_hours(day_cost: Decimal, temporal: str, granularity: str):
+    """日金额 → [(hour|None, cost)]。日级返回单元素。"""
+    if granularity != "hourly":
+        return [(None, day_cost)]
+    weights = HOURLY[HOURLY_BY_TEMPORAL.get(temporal, "flat")]
+    return [(h, c) for h, c in enumerate(distribute(day_cost, weights)) if c != 0]
+
+
+def generate_month(profile, rates, target: Decimal, ym: str, payer: str, seed: int, opts):
     y, m, days, first_dow = month_days(ym)
     rng = random.Random(f"{seed}:{ym}")
-    accounts = linked_account_ids(payer, profile)
+    accounts = build_accounts(payer, profile, opts.accounts)
+    cutoff = opts.through_day if ym == opts.through_month else None  # 月中截止（仅末月）
+
+    regions = region_split(profile, opts)
 
     # L1: target → service
     svc_budgets = distribute(target, [s["weight"] for s in profile["service_mix"]])
@@ -138,35 +226,124 @@ def generate_month(profile, rates, target: Decimal, ym: str, payer: str, seed: i
         ut_budgets = distribute(svc_budget, [u["weight"] for u in svc["usage_types"]])
         for ut, ut_budget in zip(svc["usage_types"], ut_budgets):
             key = f"{svc['product_code']}::{ut['usage_type']}"
-            rinfo = rates[key]
-            rate = Decimal(str(rinfo["on_demand_rate"]))
-            # L3: usage_type → 天
-            shape = TEMPORAL[ut["temporal"]](days, first_dow, rng)
-            daily = distribute(ut_budget, shape)
-            # L4: 天 → linked account（每天每账号一行）
-            for d, day_cost in enumerate(daily):
-                if day_cost == 0:
+            base_rinfo = rates[key]
+            # L3: usage_type → region（绑定区域的 usage_type 不分摊，全额留在基准区）
+            if _RE_REGION_PREFIX.match(ut["usage_type"]) or len(regions) == 1:
+                reg_budgets = [(regions[0][0] if not _RE_REGION_PREFIX.match(ut["usage_type"])
+                                else base_rinfo.get("region", "us-east-1"), ut_budget)]
+            else:
+                reg_budgets = list(zip([r[0] for r in regions],
+                                       distribute(ut_budget, [r[1] for r in regions])))
+            for region, reg_budget in reg_budgets:
+                if reg_budget == 0:
                     continue
-                acct_costs = distribute(day_cost, [a[1] for a in accounts])
-                for (acct, _, env), c in zip(accounts, acct_costs):
-                    if c == 0:
-                        continue
-                    usage_amount = float(c / rate)
-                    items.append(Item(d, "Usage", svc["product_code"], ut["usage_type"],
-                                      usage_amount, rate, c, acct, rinfo,
-                                      {"env": env}))
+                rinfo, rate, usage_type = regionalize(base_rinfo, ut["usage_type"], region)
+                # L4: region → 天
+                shape = TEMPORAL[ut["temporal"]](days, first_dow, rng)
+                daily = distribute(reg_budget, shape)
+                # L5: 天 → linked account → (可选)小时
+                for d, day_cost in enumerate(daily):
+                    if day_cost == 0 or (cutoff and d >= cutoff):
+                        continue    # 月中截止：只保留 cutoff 之前的天（真实滚动 CUR 的形态）
+                    acct_costs = distribute(day_cost, [a[1] for a in accounts])
+                    for (acct, _, env), c in zip(accounts, acct_costs):
+                        if c == 0:
+                            continue
+                        for hour, hc in split_hours(c, ut["temporal"], opts.granularity):
+                            if hc == 0:
+                                continue
+                            items.append(Item(d, "Usage", svc["product_code"], usage_type,
+                                              float(hc / rate), rate, hc, acct, rinfo,
+                                              {"env": env}, hour=hour))
 
     # ---- 后处理：line_item_type 重标注（不改 unblended 总额） ----
-    items = apply_savings_plans(items, profile, rng, payer)
-    items = apply_reserved_instances(items, profile, rng, payer, ym)
+    # （spike / new_service 事件在 cmd_generate 里叠加：突发用量走纯 OD，不参与 SP/RI/EDP）
+    items = apply_savings_plans(items, profile, rng, payer, opts)
+    items = apply_reserved_instances(items, profile, rng, payer, ym, opts)
     extra = []
-    extra += make_edp_discounts(items, profile, accounts, ym)
-    extra += make_support_fee(items, profile, payer, ym)
+    extra += make_edp_discounts(items, profile, accounts, ym, opts)
+    extra += make_support_fee(items, profile, payer, ym, opts)
+    extra += make_marketplace(profile, ym, days, cutoff, accounts, payer, rng)
+    extra += make_credits(profile, opts.events, ym, days, cutoff, accounts, rng)
     return items + extra, days
 
 
-def apply_savings_plans(items, profile, rng, payer):
-    sp = profile["commitments"]["savings_plans"]
+# ---------------------------------------------------------------------------
+# 事件注入：spike / new_service（叠加在 target 之上）
+# ---------------------------------------------------------------------------
+
+
+def apply_spikes(items, events, ym, rates):
+    """spike：把当天该 service 的现有 Usage 行金额放大 (factor-1) 倍作为新增 OD 行。
+
+    新增行强制 OD（sp_eligible=False）：突发用量超出 SP/RI 承诺，走按需计费，
+    这正是真实账单里 spike 的形态。
+    """
+    extra = []
+    for ev in events:
+        if ev.get("type") != "spike" or not ev["date"].startswith(ym):
+            continue
+        day = int(ev["date"][8:10]) - 1
+        factor = Decimal(str(ev["factor"])) - 1
+        if factor <= 0:
+            continue
+        for i in items:
+            if (i.day == day and i.type == "Usage" and i.product_code == ev["product_code"]
+                    and not i.extras.get("event")):
+                c = (i.cost * factor).quantize(CENT, ROUND_HALF_UP)
+                if c == 0:
+                    continue
+                rinfo = dict(i.rate_info)
+                rinfo["sp_eligible"] = False
+                rinfo["ri_eligible"] = False
+                extra.append(Item(i.day, "Usage", i.product_code, i.usage_type,
+                                  float(c / i.rate), i.rate, c, i.account, rinfo,
+                                  {**i.extras, "event": "spike"}, hour=i.hour))
+    return extra
+
+
+def make_new_service_items(events, rates, ym, days, cutoff, accounts, rng):
+    """new_service：从 start 日起线性爬坡（ramp_days 天到满负荷）的新增服务用量。"""
+    out = []
+    for ev in events:
+        if ev.get("type") != "new_service":
+            continue
+        key = f"{ev['product_code']}::{ev['usage_type']}"
+        if key not in rates:
+            sys.exit(f"事件 new_service 引用的 {key} 不在 rate_catalog 中")
+        rinfo = rates[key]
+        rate = Decimal(str(rinfo["on_demand_rate"]))
+        full_daily = Decimal(str(ev["monthly_cost_at_full"])) / Decimal(days)
+        start_day = int(ev["start"][8:10]) - 1 if ev["start"].startswith(ym) else \
+            (0 if ev["start"] < ym else None)
+        if start_day is None:
+            continue
+        ramp = max(int(ev.get("ramp_days", 7)), 1)
+        acct = accounts[0][0]                   # 新服务先在主账号上线
+        for d in range(start_day, days):
+            if cutoff and d >= cutoff:
+                break
+            fullness = min(1.0, (d - start_day + 1) / ramp)
+            c = (full_daily * Decimal(str(fullness))).quantize(CENT, ROUND_HALF_UP)
+            if c == 0:
+                continue
+            out.append(Item(d, "Usage", ev["product_code"], ev["usage_type"],
+                            float(c / rate), rate, c, acct, rinfo,
+                            {"env": "prod", "event": "new_service"}))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# SP / RI / EDP / Support（CLI 可覆盖场景默认）
+# ---------------------------------------------------------------------------
+
+
+def apply_savings_plans(items, profile, rng, payer, opts):
+    sp = dict(profile["commitments"]["savings_plans"])
+    if opts.no_commitments:
+        return items
+    if opts.sp_coverage is not None:
+        sp["coverage"], sp["enabled"] = opts.sp_coverage, opts.sp_coverage > 0
     if not sp["enabled"]:
         return items
     arn = f"arn:aws:savingsplans::{payer}:savingsplan/{uuid.UUID(int=rng.getrandbits(128))}"
@@ -178,16 +355,22 @@ def apply_savings_plans(items, profile, rng, payer):
         if acc >= covered_target:
             break
         i.type = "SavingsPlanCoveredUsage"
-        sp_rate = i.rate * (1 - Decimal(str(sp["discount_vs_ondemand"])))
+        disc = Decimal(str(sp["discount_vs_ondemand"]))
         i.extras["sp_arn"] = arn
-        i.extras["sp_rate"] = sp_rate
-        i.extras["sp_effective_cost"] = (i.cost * (1 - Decimal(str(sp["discount_vs_ondemand"])))).quantize(CENT, ROUND_HALF_UP)
+        i.extras["sp_rate"] = i.rate * (1 - disc)
+        i.extras["sp_effective_cost"] = (i.cost * (1 - disc)).quantize(CENT, ROUND_HALF_UP)
         acc += i.cost
     return items
 
 
-def apply_reserved_instances(items, profile, rng, payer, ym):
-    ri = profile["commitments"].get("reserved_instances") or {}
+def apply_reserved_instances(items, profile, rng, payer, ym, opts):
+    ri = dict(profile["commitments"].get("reserved_instances") or {})
+    if opts.no_commitments:
+        return items
+    if opts.ri_coverage is not None:
+        ri["coverage"], ri["enabled"] = opts.ri_coverage, opts.ri_coverage > 0
+        ri.setdefault("effective_discount", 0.32)
+        ri.setdefault("upfront_ratio", 0.5)
     if not ri.get("enabled"):
         return items
     eligible = [i for i in items if i.type == "Usage" and i.rate_info.get("ri_eligible")]
@@ -203,39 +386,43 @@ def apply_reserved_instances(items, profile, rng, payer, ym):
         covered.append(i)
 
     # 被覆盖行 → DiscountedUsage：unblended=0，effective = OD×(1-discount)
-    # 其 OD 金额转移到月初 RIFee 行（保持月度 unblended 总额不变）
-    ri_fee_total = Decimal("0")
+    # 其 OD 金额转移到月初 RIFee 行（保持月度 unblended 总额不变）。
+    # RI subscription 是 region 级的：按 region 分组出 RIFee（多 region 时 region 分布不失真）
+    by_region: dict[str, list] = {}
     for i in covered:
         eff = (i.cost * (1 - Decimal(str(ri["effective_discount"])))).quantize(CENT, ROUND_HALF_UP)
-        ri_fee_total += i.cost
         i.type = "DiscountedUsage"
         i.extras["ri_effective_cost"] = eff
         i.extras["ri_subscription_id"] = sub_id
-        i.extras["od_cost"] = i.cost   # OD 等值，供 pricing_public_on_demand_cost / target 口径
-        i.cost = Decimal("0")
+        i.extras["od_cost"] = i.cost
+        by_region.setdefault(i.rate_info.get("region", ""), []).append(i)
 
-    if ri_fee_total > 0:
-        # RIFee 行 unblended = 覆盖行的 OD 全额（重标注、不改月度 unblended 总额，保证 target 精度）。
+    for n, (region, group) in enumerate(sorted(by_region.items())):
+        # RIFee 行 unblended = 该 region 覆盖行的 OD 全额（重标注、不改月度 unblended 总额）。
         # RI 折扣只体现在 reservation_* 摊销列（节省金额看 effective_cost 口径）。
-        fee = ri_fee_total
+        fee = sum((i.cost for i in group), Decimal("0"))
+        for i in group:
+            i.cost = Decimal("0")
+        if fee == 0:
+            continue
         amortized = (fee * (1 - Decimal(str(ri["effective_discount"])))).quantize(CENT, ROUND_HALF_UP)
         upfront = (amortized * Decimal(str(ri.get("upfront_ratio", 0)))).quantize(CENT, ROUND_HALF_UP)
-        recurring = amortized - upfront
-        first = covered[0]
+        first = group[0]
         items.append(Item(0, "RIFee", first.product_code, first.usage_type + ":RIFee",
                           0.0, Decimal("0"), fee, first.account, first.rate_info,
-                          {"ri_subscription_id": sub_id,
-                           "ri_upfront": upfront, "ri_recurring": recurring,
-                           "ri_count": len(covered)}))
+                          {"ri_subscription_id": f"{sub_id}{n}",
+                           "ri_upfront": upfront, "ri_recurring": amortized - upfront,
+                           "ri_count": len(group)}))
     return items
 
 
-def make_edp_discounts(items, profile, accounts, ym):
-    edp = profile["discounts"]["edp"]
+def make_edp_discounts(items, profile, accounts, ym, opts):
+    edp = dict(profile["discounts"]["edp"])
+    if opts.edp_rate is not None:
+        edp["rate"], edp["enabled"] = opts.edp_rate, opts.edp_rate > 0
     if not edp["enabled"]:
         return []
     rate = Decimal(str(edp["rate"]))
-    # 按 (service, account) 聚合出负数行
     base: dict[tuple, Decimal] = {}
     proto: dict[tuple, Item] = {}
     for i in items:
@@ -248,22 +435,35 @@ def make_edp_discounts(items, profile, accounts, ym):
         disc = -(b * rate).quantize(CENT, ROUND_HALF_UP)
         if disc == 0:
             continue
-        p = proto[k]
         out.append(Item(0, "EdpDiscount", k[0], "EdpDiscount", 0.0, Decimal("0"),
-                        disc, k[1], p.rate_info, {"edp": True}))
+                        disc, k[1], proto[k].rate_info, {"edp": True}))
     return out
 
 
-def make_support_fee(items, profile, payer, ym):
-    plan = profile.get("support", {}).get("plan")
-    if not plan:
+SUPPORT_TIERS = {
+    # plan: (最低费用, [(阶梯上限, 费率), ...]，None=无上限)
+    "business": (Decimal("100"), [(Decimal("10000"), Decimal("0.10")),
+                                  (Decimal("80000"), Decimal("0.07")),
+                                  (Decimal("250000"), Decimal("0.05")),
+                                  (None, Decimal("0.03"))]),
+    "enterprise": (Decimal("15000"), [(Decimal("150000"), Decimal("0.10")),
+                                      (Decimal("500000"), Decimal("0.07")),
+                                      (Decimal("1000000"), Decimal("0.05")),
+                                      (None, Decimal("0.03"))]),
+    "developer": (Decimal("29"), [(None, Decimal("0.03"))]),
+}
+SUPPORT_PRODUCT = {"business": ("AWSSupportBusiness", "AWS Support (Business)"),
+                   "enterprise": ("OCBPremiumSupport", "AWS Support (Enterprise)"),
+                   "developer": ("AWSDeveloperSupport", "AWS Support (Developer)")}
+
+
+def make_support_fee(items, profile, payer, ym, opts):
+    plan = (opts.support or profile.get("support", {}).get("plan") or "none").lower()
+    if plan == "none" or plan not in SUPPORT_TIERS:
         return []
     usage_total = sum((i.cost for i in items if i.cost > 0), Decimal("0"))
-    # Business Support 阶梯
-    tiers = [(Decimal("10000"), Decimal("0.10")), (Decimal("80000"), Decimal("0.07")),
-             (Decimal("250000"), Decimal("0.05")), (None, Decimal("0.03"))]
-    fee, prev = Decimal("0"), Decimal("0")
-    remaining = usage_total
+    minimum, tiers = SUPPORT_TIERS[plan]
+    fee, prev, remaining = Decimal("0"), Decimal("0"), usage_total
     for cap, pct in tiers:
         band = remaining if cap is None else min(remaining, cap - prev)
         if band <= 0:
@@ -271,14 +471,54 @@ def make_support_fee(items, profile, payer, ym):
         fee += band * pct
         remaining -= band
         prev = cap if cap is not None else prev
-    fee = max(fee, Decimal("100")).quantize(CENT, ROUND_HALF_UP)
-    return [Item(0, "Fee", "AWSSupportBusiness", "Dollar", float(fee), Decimal("1"),
-                 fee, payer,
-                 {"product_name": "AWS Support (Business)", "servicecode": "AWSSupportBusiness",
-                  "pricing_unit": "Dollar", "region": "", "operation": "",
-                  "edp_eligible": False,
-                  "description": "AWS Support (Business)"},
+    fee = max(fee, minimum).quantize(CENT, ROUND_HALF_UP)
+    code, name = SUPPORT_PRODUCT[plan]
+    return [Item(0, "Fee", code, "Dollar", float(fee), Decimal("1"), fee, payer,
+                 {"product_name": name, "servicecode": code, "pricing_unit": "Dollar",
+                  "region": "", "operation": "", "edp_eligible": False,
+                  "description": name},
                  {"support": True})]
+
+
+# ---------------------------------------------------------------------------
+# Marketplace 订阅 与 Credit（target 之外的叠加）
+# ---------------------------------------------------------------------------
+
+
+def make_marketplace(profile, ym, days, cutoff, accounts, payer, rng):
+    subs = (profile.get("marketplace") or {}).get("subscriptions") or []
+    out = []
+    for sub in subs:
+        day = int(sub.get("billing_day", 1)) - 1
+        if cutoff and day >= cutoff:
+            continue
+        fee = Decimal(str(sub["monthly_fee"])).quantize(CENT, ROUND_HALF_UP)
+        out.append(Item(day, "Usage", sub.get("product_code", "MarketplaceSubscription"),
+                        "SoftwareUsage", 1.0, fee, fee, accounts[0][0],
+                        {"product_name": sub["name"], "servicecode": "AWSMarketplace",
+                         "pricing_unit": "Units", "region": "", "operation": "",
+                         "edp_eligible": False,
+                         "description": f"{sub['name']} monthly subscription"},
+                        {"mp_vendor": sub.get("vendor", ""), "marketplace": True}))
+    return out
+
+
+def make_credits(profile, events, ym, days, cutoff, accounts, rng):
+    creds = list((profile.get("credits") or []))
+    creds += [e for e in events if e.get("type") == "credit" and e["date"].startswith(ym)]
+    out = []
+    for cr in creds:
+        day = (int(cr["date"][8:10]) - 1) if "date" in cr else int(cr.get("day", 5)) - 1
+        if day >= days or (cutoff and day >= cutoff):
+            continue
+        amount = -abs(Decimal(str(cr["amount"]))).quantize(CENT, ROUND_HALF_UP)
+        out.append(Item(day, "Credit", cr.get("product_code", "AmazonEC2"), "Credit",
+                        0.0, Decimal("0"), amount, accounts[0][0],
+                        {"product_name": "", "servicecode": "", "pricing_unit": "",
+                         "region": "", "operation": "", "edp_eligible": False,
+                         "description": cr.get("description", "AWS Credit")},
+                        {"credit": True}))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -289,8 +529,8 @@ def make_support_fee(items, profile, payer, ym):
 def item_to_row(i: Item, ym: str, payer: str, days: int, rng: random.Random,
                 resource_pool: dict) -> dict:
     y, m = int(ym[:4]), int(ym[5:7])
-    start = datetime(y, m, 1) + timedelta(days=i.day)
-    end = start + timedelta(days=1)
+    start = datetime(y, m, 1) + timedelta(days=i.day, hours=i.hour or 0)
+    end = start + (timedelta(hours=1) if i.hour is not None else timedelta(days=1))
     bill_start = datetime(y, m, 1)
     bill_end = datetime(y + (m == 12), m % 12 + 1, 1)
     ri_fee_span = i.type == "RIFee"
@@ -298,14 +538,16 @@ def item_to_row(i: Item, ym: str, payer: str, days: int, rng: random.Random,
     usage_end = bill_end if ri_fee_span else end
 
     r = i.rate_info
+    is_mp = i.extras.get("marketplace")
     row = {
         "identity_line_item_id": hashlib.sha256(
-            f"{payer}:{ym}:{i.day}:{i.type}:{i.product_code}:{i.usage_type}:{i.account}:{i.cost}".encode()
+            f"{payer}:{ym}:{i.day}:{i.hour}:{i.type}:{i.product_code}:{i.usage_type}:"
+            f"{i.account}:{i.cost}:{i.extras.get('event','')}".encode()
         ).hexdigest()[:52],
         "identity_time_interval": f"{usage_start:%Y-%m-%dT%H:%M:%SZ}/{usage_end:%Y-%m-%dT%H:%M:%SZ}",
-        "bill_invoice_id": hashlib.sha256(f"inv:{payer}:{ym}".encode()).hexdigest()[:10].upper(),
+        "bill_invoice_id": hashlib.sha256(f"inv:{payer}:{ym}:{'mp' if is_mp else 'aws'}".encode()).hexdigest()[:10].upper(),
         "bill_invoicing_entity": "Amazon Web Services, Inc.",
-        "bill_billing_entity": "AWS",
+        "bill_billing_entity": "AWS Marketplace" if is_mp else "AWS",
         "bill_bill_type": "Anniversary",
         "bill_payer_account_id": payer,
         "bill_billing_period_start_date": bill_start,
@@ -331,7 +573,8 @@ def item_to_row(i: Item, ym: str, payer: str, days: int, rng: random.Random,
         "line_item_tax_type": "",
         "line_item_net_unblended_rate": "",
         "line_item_net_unblended_cost": float(i.cost),
-        "line_item_legal_entity": "Amazon Web Services, Inc.",
+        "line_item_legal_entity": i.extras.get("mp_vendor") or r.get("legal_entity")
+                                   or "Amazon Web Services, Inc.",
         "product_product_name": r.get("product_name", ""),
         "product_region": r.get("region", ""),
         "product_region_code": r.get("region", ""),
@@ -347,11 +590,11 @@ def item_to_row(i: Item, ym: str, payer: str, days: int, rng: random.Random,
     }
 
     # 资源 id（instance/volume 类才有；小池稳定复用）
-    if i.usage_type.startswith(("BoxUsage", "InstanceUsage", "NodeUsage")):
+    if i.usage_type.startswith(("BoxUsage", "InstanceUsage", "NodeUsage", "Host", "Node:")):
         pool_key = (i.product_code, i.usage_type, i.account)
         if pool_key not in resource_pool:
             n = rng.randint(2, 5)
-            prefix = "i-" if i.product_code == "AmazonEC2" else ""
+            prefix = "i-" if i.product_code in ("AmazonEC2", "ElasticMapReduce") else ""
             mk = (lambda: prefix + hashlib.sha256(f"{pool_key}:{rng.random()}".encode()).hexdigest()[:17]) \
                 if prefix else (lambda: f"{i.product_code.lower().replace('amazon','')}-{hashlib.sha256(str(rng.random()).encode()).hexdigest()[:12]}")
             resource_pool[pool_key] = [mk() for _ in range(n)]
@@ -395,6 +638,10 @@ def item_to_row(i: Item, ym: str, payer: str, days: int, rng: random.Random,
         row["pricing_term"] = ""
         row["line_item_line_item_description"] = "EDP Discount"
         row["pricing_public_on_demand_cost"] = 0.0
+    elif i.type == "Credit":
+        row["pricing_term"] = ""
+        row["pricing_public_on_demand_cost"] = 0.0
+        row["line_item_line_item_description"] = r.get("description", "AWS Credit")
     elif i.type == "Fee":
         row["pricing_term"] = ""
 
@@ -402,12 +649,8 @@ def item_to_row(i: Item, ym: str, payer: str, days: int, rng: random.Random,
 
 
 def _region_location(region: str) -> str:
-    return {
-        "us-east-1": "US East (N. Virginia)",
-        "us-west-2": "US West (Oregon)",
-        "ap-northeast-1": "Asia Pacific (Tokyo)",
-        "eu-west-1": "EU (Ireland)",
-    }.get(region, "")
+    spec = REGIONS.get(region)
+    return spec["location"] if spec else ""
 
 
 # ---------------------------------------------------------------------------
@@ -448,30 +691,80 @@ def iter_months(start: str, end: str):
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
 
 
-def cmd_generate(args):
+def monthly_targets(months: list[str], args) -> dict[str, Decimal]:
+    """--targets csv 优先；否则 --target [+ --growth 月环比%]。"""
+    if args.targets:
+        vals = [Decimal(v.strip()) for v in args.targets.split(",")]
+        if len(vals) != len(months):
+            sys.exit(f"--targets 有 {len(vals)} 个值，但账期共 {len(months)} 个月")
+        return dict(zip(months, vals))
+    base = Decimal(str(args.target))
+    g = 1 + Decimal(str(args.growth or 0)) / 100
+    return {ym: (base * g ** i).quantize(CENT, ROUND_HALF_UP) for i, ym in enumerate(months)}
+
+
+def load_profile(args) -> tuple[dict, dict]:
     profile = yaml.safe_load((SKILL_DIR / "scenarios" / f"{args.scenario}.yaml").read_text())
     rates = yaml.safe_load((SKILL_DIR / "rate_catalog.yaml").read_text())["rates"]
 
-    # 校验 profile 引用的 rate 是否齐全
+    if args.exclude:
+        drop = {s.strip() for s in args.exclude.split(",")}
+        kept = [s for s in profile["service_mix"] if s["product_code"] not in drop]
+        if not kept:
+            sys.exit("--exclude 把所有 service 都排除了")
+        profile["service_mix"] = kept          # distribute() 自动按剩余权重归一化
+
     missing = [f"{s['product_code']}::{u['usage_type']}"
                for s in profile["service_mix"] for u in s["usage_types"]
                if f"{s['product_code']}::{u['usage_type']}" not in rates]
     if missing:
         sys.exit(f"rate_catalog 缺少: {missing}")
+    return profile, rates
 
-    target = Decimal(str(args.target))
+
+def cmd_generate(args):
+    profile, rates = load_profile(args)
+    months = list(iter_months(args.start, args.end))
+    targets = monthly_targets(months, args)
+
+    args.events = yaml.safe_load(Path(args.events).read_text())["events"] if args.events else []
+    args.regions_list = None
+    if args.regions:
+        args.regions_list = []
+        for part in args.regions.split(","):
+            code, _, w = part.strip().partition(":")
+            if code not in REGIONS:
+                sys.exit(f"未知 region: {code}（支持: {', '.join(REGIONS)}）")
+            args.regions_list.append((code, float(w or 1)))
+    args.through_month, args.through_day = None, None
+    if args.through:
+        args.through_month = args.through[:7]
+        args.through_day = int(args.through[8:10])
+        if args.through_month != months[-1]:
+            sys.exit("--through 必须落在最后一个账期月内")
+
     out_root = Path(args.out)
-    print(f"scenario={args.scenario}  target=${target:,}/月  payer={args.payer}  seed={args.seed}")
+    print(f"scenario={args.scenario}  payer={args.payer}  seed={args.seed}"
+          f"  granularity={args.granularity}"
+          + (f"  through={args.through}" if args.through else ""))
 
-    for ym in iter_months(args.start, args.end):
-        items, days = generate_month(profile, rates, target, ym, args.payer, args.seed)
+    for ym in months:
+        target = targets[ym]
+        items, days = generate_month(profile, rates, target, ym, args.payer, args.seed, args)
+        items += apply_spikes(items, args.events, ym, rates)
+        items += make_new_service_items(args.events, rates, ym, days,
+                                        args.through_day if ym == args.through_month else None,
+                                        build_accounts(args.payer, profile, args.accounts),
+                                        random.Random(f"{args.seed}:{ym}:ev"))
         rng = random.Random(f"{args.seed}:{ym}:rows")
         pool: dict = {}
         rows = [item_to_row(i, ym, args.payer, days, rng, pool) for i in items]
         f, n = write_month(rows, out_root, args.payer, ym)
-        usage_sum = sum((i.cost for i in items if i.type in
-                         ("Usage", "SavingsPlanCoveredUsage", "DiscountedUsage", "RIFee")), Decimal("0"))
-        print(f"  {ym}: rows={n:,}  usage_gross=${usage_sum:,}  → {f}")
+        base = sum((i.cost for i in items
+                    if i.type in ("Usage", "SavingsPlanCoveredUsage", "DiscountedUsage", "RIFee")
+                    and not i.extras.get("event") and not i.extras.get("marketplace")), Decimal("0"))
+        note = " (partial)" if ym == args.through_month else ""
+        print(f"  {ym}: rows={n:,}  base_usage=${base:,}（target=${target:,}）{note}  → {f}")
     print("done")
 
 
@@ -490,19 +783,21 @@ def cmd_validate(args):
     ncols = con.execute("SELECT count(*) FROM (DESCRIBE cur)").fetchone()[0]
     print(f"[1] 列数: {ncols}（474 + 分区 payer/year/month = 477）", "PASS" if ncols == 477 else "FAIL")
 
-    print("\n[2] 月度 usage_gross（Usage 族 unblended 合计，按 payer）:")
+    print("\n[2] 月度 usage_gross（Usage 族、billing_entity=AWS、按 payer；含事件叠加）:")
     for payer, ym, total in con.execute("""
         SELECT CAST(payer AS VARCHAR), strftime(line_item_usage_start_date, '%Y-%m') ym,
                ROUND(SUM(line_item_unblended_cost),2)
         FROM cur WHERE line_item_line_item_type IN
             ('Usage','SavingsPlanCoveredUsage','DiscountedUsage','RIFee')
+          AND bill_billing_entity = 'AWS'
         GROUP BY 1, 2 ORDER BY 1, 2""").fetchall():
         print(f"    payer={payer}  {ym}: ${total:,.2f}")
 
-    print("\n[3] service mix（Usage 族）:")
+    print("\n[3] service mix（Usage 族、AWS entity）:")
     for pc, total, pct in con.execute("""
         WITH u AS (SELECT * FROM cur WHERE line_item_line_item_type IN
-            ('Usage','SavingsPlanCoveredUsage','DiscountedUsage','RIFee'))
+            ('Usage','SavingsPlanCoveredUsage','DiscountedUsage','RIFee')
+            AND bill_billing_entity='AWS')
         SELECT line_item_product_code, ROUND(SUM(line_item_unblended_cost),2) t,
                ROUND(100*SUM(line_item_unblended_cost)/(SELECT SUM(line_item_unblended_cost) FROM u),1)
         FROM u GROUP BY 1 ORDER BY t DESC""").fetchall():
@@ -512,32 +807,73 @@ def cmd_validate(args):
     for t, n, total in con.execute("""
         SELECT line_item_line_item_type, count(*), ROUND(SUM(line_item_unblended_cost),2)
         FROM cur GROUP BY 1 ORDER BY 3 DESC""").fetchall():
-        print(f"    {t:26s} rows={n:>7,}  ${total:>12,.2f}")
+        print(f"    {t:26s} rows={n:>8,}  ${total:>12,.2f}")
+
+    print("\n[R] region 分布（Usage 族）:")
+    for reg, total, pct in con.execute("""
+        WITH u AS (SELECT * FROM cur WHERE line_item_line_item_type IN
+            ('Usage','SavingsPlanCoveredUsage','DiscountedUsage','RIFee')
+            AND product_region_code <> '')
+        SELECT product_region_code, ROUND(SUM(line_item_unblended_cost),2) t,
+               ROUND(100*SUM(line_item_unblended_cost)/(SELECT SUM(line_item_unblended_cost) FROM u),1)
+        FROM u GROUP BY 1 ORDER BY t DESC""").fetchall():
+        print(f"    {reg:16s} ${total:>12,.2f}  {pct}%")
+
+    print("\n[5] billing entity 拆分（AWS vs Marketplace）:")
+    for be, n, total in con.execute("""
+        SELECT bill_billing_entity, count(*), ROUND(SUM(line_item_unblended_cost),2)
+        FROM cur GROUP BY 1 ORDER BY 3 DESC""").fetchall():
+        print(f"    {be:18s} rows={n:>8,}  ${total:>12,.2f}")
 
     edp_pos = con.execute("SELECT count(*) FROM cur WHERE line_item_line_item_type='EdpDiscount' AND line_item_unblended_cost>=0").fetchone()[0]
-    print(f"\n[5] EdpDiscount 全为负: {'PASS' if edp_pos==0 else f'FAIL ({edp_pos} 行 >=0)'}")
+    cred_pos = con.execute("SELECT count(*) FROM cur WHERE line_item_line_item_type='Credit' AND line_item_unblended_cost>=0").fetchone()[0]
+    print(f"\n[6] EdpDiscount 全为负: {'PASS' if edp_pos==0 else f'FAIL ({edp_pos})'}"
+          f" | Credit 全为负: {'PASS' if cred_pos==0 else f'FAIL ({cred_pos})'}")
 
     sp = con.execute("""
         SELECT ROUND(SUM(CASE WHEN line_item_line_item_type='SavingsPlanCoveredUsage' THEN line_item_unblended_cost END)
-             / SUM(CASE WHEN line_item_line_item_type IN ('Usage','SavingsPlanCoveredUsage') THEN line_item_unblended_cost END), 3)
+             / NULLIF(SUM(CASE WHEN line_item_line_item_type IN ('Usage','SavingsPlanCoveredUsage') THEN line_item_unblended_cost END),0), 3)
         FROM cur WHERE line_item_product_code='AmazonEC2' AND line_item_usage_type LIKE 'BoxUsage%'""").fetchone()[0]
-    print(f"[6] EC2 BoxUsage SP 覆盖率: {sp}")
+    print(f"[7] EC2 BoxUsage SP 覆盖率: {sp}")
 
-    print("\n[7] 日趋势（前 14 天 usage 合计）:")
+    print("\n[8] 日趋势（前 14 天 usage 合计）:")
     for d, total in con.execute("""
-        SELECT strftime(line_item_usage_start_date, '%m-%d') d, ROUND(SUM(line_item_unblended_cost),0)
+        SELECT strftime(CAST(line_item_usage_start_date AS DATE), '%m-%d') d,
+               ROUND(SUM(line_item_unblended_cost),0)
         FROM cur WHERE line_item_line_item_type IN ('Usage','SavingsPlanCoveredUsage')
-        GROUP BY line_item_usage_start_date ORDER BY line_item_usage_start_date LIMIT 14""").fetchall():
+        GROUP BY 1 ORDER BY 1 LIMIT 14""").fetchall():
         print(f"    {d}: ${total:>10,.0f}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--scenario", help="场景名（scenarios/ 下的 yaml）")
-    ap.add_argument("--target", type=float, help="目标月度 usage gross 总额（USD）")
+    # 金额（三选一组合）
+    ap.add_argument("--target", type=float, help="目标月度 usage gross（USD，AWS entity）")
+    ap.add_argument("--growth", type=float, help="月环比增长 %%（配合 --target）")
+    ap.add_argument("--targets", help="每月金额 csv（如 100000,120000），与账期月数一致")
+    # 账期
     ap.add_argument("--start", help="起始月 YYYY-MM")
     ap.add_argument("--end", help="结束月 YYYY-MM（含）")
+    ap.add_argument("--through", metavar="YYYY-MM-DD",
+                    help="月中截止：最后一个月只生成到该日（含），模拟滚动写入的当月 CUR")
+    # 结构覆盖
     ap.add_argument("--payer", default="123456789012", help="payer 账号（12 位）")
+    ap.add_argument("--accounts", type=int, help="linked account 数量（覆盖场景默认拓扑）")
+    ap.add_argument("--sp-coverage", type=float, dest="sp_coverage", help="SP 覆盖率 0-1（覆盖场景默认）")
+    ap.add_argument("--ri-coverage", type=float, dest="ri_coverage", help="RI 覆盖率 0-1（覆盖场景默认）")
+    ap.add_argument("--edp-rate", type=float, dest="edp_rate", help="EDP 折扣率 0-1（覆盖场景默认）")
+    ap.add_argument("--no-commitments", action="store_true", dest="no_commitments",
+                    help="全 OD：禁用 SP 和 RI")
+    ap.add_argument("--support", choices=["business", "enterprise", "developer", "none"],
+                    help="Support plan（覆盖场景默认）")
+    ap.add_argument("--exclude", help="从场景中排除的 service（csv，如 AmazonElastiCache）")
+    ap.add_argument("--regions", help="多 region 分摊（覆盖场景默认），格式 code:weight csv，"
+                                      "如 us-east-1:0.5,ap-northeast-1:0.3,eu-west-1:0.2")
+    # 事件与粒度
+    ap.add_argument("--events", help="事件注入 YAML（spike/new_service/credit），见 events.example.yaml")
+    ap.add_argument("--granularity", choices=["daily", "hourly"], default="daily")
+    # 其他
     ap.add_argument("--out", default="./out", help="输出根目录")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--validate", metavar="DIR", help="校验模式：对已生成目录跑自检")
@@ -546,8 +882,8 @@ def main():
     if args.validate:
         cmd_validate(args)
     else:
-        if not (args.scenario and args.target and args.start and args.end):
-            ap.error("generate 模式需要 --scenario --target --start --end")
+        if not (args.scenario and (args.target or args.targets) and args.start and args.end):
+            ap.error("generate 模式需要 --scenario、--target 或 --targets、--start、--end")
         cmd_generate(args)
 
 
