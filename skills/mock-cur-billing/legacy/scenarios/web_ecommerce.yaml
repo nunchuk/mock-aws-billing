@@ -1,0 +1,70 @@
+# 场景：Web / 电商流量型
+# 特征：流量驱动，工作日高/周末低；SP 覆盖 compute；EDP + Business Support。
+name: web_ecommerce
+display_name: "Web / 电商流量型"
+description: >
+  EC2+CloudFront+ALB+S3+RDS+ElastiCache 为主的流量型架构。
+  Compute 有 Savings Plan 覆盖，全账单享 EDP 折扣，Business Support。
+
+# service_mix: 目标月度 Usage 总额如何分到 service / usage_type。
+# weight 归一化使用；usage_type 级 weight 同理。temporal 引用内置 shape 名。
+service_mix:
+  - product_code: AmazonEC2
+    weight: 0.38
+    usage_types:
+      - { usage_type: "BoxUsage:m5.xlarge",       weight: 0.42, temporal: diurnal_web }
+      - { usage_type: "BoxUsage:c5.2xlarge",      weight: 0.28, temporal: diurnal_web }
+      - { usage_type: "EBS:VolumeUsage.gp3",      weight: 0.14, temporal: flat }
+      - { usage_type: "NatGateway-Hours",         weight: 0.06, temporal: flat }
+      - { usage_type: "DataTransfer-Out-Bytes",   weight: 0.10, temporal: diurnal_web }
+  - product_code: AmazonCloudFront
+    weight: 0.20
+    usage_types:
+      - { usage_type: "US-DataTransfer-Out-Bytes", weight: 0.85, temporal: diurnal_web }
+      - { usage_type: "US-Requests-HTTPS-Proxy",   weight: 0.15, temporal: diurnal_web }
+  - product_code: AWSELB
+    weight: 0.07
+    usage_types:
+      - { usage_type: "LoadBalancerUsage", weight: 0.45, temporal: flat }
+      - { usage_type: "LCUUsage",          weight: 0.55, temporal: diurnal_web }
+  - product_code: AmazonS3
+    weight: 0.14
+    usage_types:
+      - { usage_type: "TimedStorage-ByteHrs", weight: 0.60, temporal: growth }
+      - { usage_type: "Requests-Tier1",       weight: 0.15, temporal: diurnal_web }
+      - { usage_type: "Requests-Tier2",       weight: 0.25, temporal: diurnal_web }
+  - product_code: AmazonRDS
+    weight: 0.14
+    usage_types:
+      - { usage_type: "InstanceUsage:db.r5.xlarge", weight: 0.72, temporal: flat }
+      - { usage_type: "RDS:GP2-Storage",            weight: 0.28, temporal: growth }
+  - product_code: AmazonElastiCache
+    weight: 0.07
+    usage_types:
+      - { usage_type: "NodeUsage:cache.r6g.large", weight: 1.0, temporal: flat }
+
+commitments:
+  savings_plans:
+    enabled: true
+    coverage: 0.40              # 40% 的 sp_eligible usage 被 Compute SP 覆盖
+    discount_vs_ondemand: 0.28  # SP 费率比 OD 低 28%
+  reserved_instances:
+    enabled: false
+
+discounts:
+  edp:
+    enabled: true
+    rate: 0.06                  # EDP 6%，对 edp_eligible 行出负数 EdpDiscount
+
+support:
+  plan: Business                # 阶梯: 10% (<=10K) / 7% (10K-80K) / 5% (80K-250K) / 3% (>250K)，最低 $100
+
+tax:
+  enabled: false
+
+# 账户拓扑：linked account 按权重分摊用量
+accounts:
+  linked_accounts:
+    - { id_suffix: 1, weight: 0.55, env_tag: prod }
+    - { id_suffix: 2, weight: 0.30, env_tag: staging }
+    - { id_suffix: 3, weight: 0.15, env_tag: dev }

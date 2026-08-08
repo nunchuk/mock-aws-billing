@@ -1,0 +1,246 @@
+# 费率表：仅覆盖场景 profile 引用到的 usage_type。
+# rate 不追求当日真实价格，只需量级合理 + 高精度外观（真实 CUR rate 字段风格）。
+# key 格式: "<line_item_product_code>::<line_item_usage_type>"
+#
+# 字段：
+#   on_demand_rate  : OD 单价（usage_amount 反推除数）
+#   pricing_unit    : CUR pricing_unit / line_item 单位
+#   product_name    : product_product_name
+#   operation       : line_item_operation
+#   region          : product_region_code（usage_type 带区域前缀时保持一致）
+#   servicecode     : product_servicecode
+#   sp_eligible     : 可被 Compute Savings Plan 覆盖
+#   ri_eligible     : 可被 Reserved Instance 覆盖
+#   edp_eligible    : 计入 EDP 折扣基数
+#   instance_type   : product_instance_type（有则填）
+#   description     : line_item_line_item_description 模板
+
+version: "2024-approx"
+rates:
+  # ---------------- EC2 ----------------
+  "AmazonEC2::BoxUsage:m5.xlarge":
+    on_demand_rate: 0.1920000000
+    pricing_unit: Hrs
+    product_name: "Amazon Elastic Compute Cloud"
+    operation: "RunInstances"
+    region: us-east-1
+    servicecode: AmazonEC2
+    sp_eligible: true
+    ri_eligible: true
+    edp_eligible: true
+    instance_type: m5.xlarge
+    description: "$0.192 per On Demand Linux m5.xlarge Instance Hour"
+  "AmazonEC2::BoxUsage:c5.2xlarge":
+    on_demand_rate: 0.3400000000
+    pricing_unit: Hrs
+    product_name: "Amazon Elastic Compute Cloud"
+    operation: "RunInstances"
+    region: us-east-1
+    servicecode: AmazonEC2
+    sp_eligible: true
+    ri_eligible: true
+    edp_eligible: true
+    instance_type: c5.2xlarge
+    description: "$0.34 per On Demand Linux c5.2xlarge Instance Hour"
+  "AmazonEC2::BoxUsage:r5.2xlarge":
+    on_demand_rate: 0.5040000000
+    pricing_unit: Hrs
+    product_name: "Amazon Elastic Compute Cloud"
+    operation: "RunInstances"
+    region: us-east-1
+    servicecode: AmazonEC2
+    sp_eligible: true
+    ri_eligible: true
+    edp_eligible: true
+    instance_type: r5.2xlarge
+    description: "$0.504 per On Demand Linux r5.2xlarge Instance Hour"
+  "AmazonEC2::EBS:VolumeUsage.gp3":
+    on_demand_rate: 0.0800000000
+    pricing_unit: GB-Mo
+    product_name: "Amazon Elastic Compute Cloud"
+    operation: "CreateVolume-Gp3"
+    region: us-east-1
+    servicecode: AmazonEC2
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.08 per GB-month of General Purpose (gp3) provisioned storage - US East (Northern Virginia)"
+  "AmazonEC2::EBS:SnapshotUsage":
+    on_demand_rate: 0.0500000000
+    pricing_unit: GB-Mo
+    product_name: "Amazon Elastic Compute Cloud"
+    operation: "CreateSnapshot"
+    region: us-east-1
+    servicecode: AmazonEC2
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.05 per GB-Month of snapshot data stored - US East (Northern Virginia)"
+  "AmazonEC2::NatGateway-Hours":
+    on_demand_rate: 0.0450000000
+    pricing_unit: Hrs
+    product_name: "Amazon Elastic Compute Cloud"
+    operation: "NatGateway"
+    region: us-east-1
+    servicecode: AmazonEC2
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.045 per NAT Gateway Hour"
+  "AmazonEC2::DataTransfer-Out-Bytes":
+    on_demand_rate: 0.0900000000
+    pricing_unit: GB
+    product_name: "Amazon Elastic Compute Cloud"
+    operation: "RunInstances"
+    region: us-east-1
+    servicecode: AWSDataTransfer
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.090 per GB - first 10 TB / month data transfer out beyond the global free tier"
+
+  # ---------------- CloudFront ----------------
+  "AmazonCloudFront::US-DataTransfer-Out-Bytes":
+    on_demand_rate: 0.0850000000
+    pricing_unit: GB
+    product_name: "Amazon CloudFront"
+    operation: "GET"
+    region: "us-east-1"
+    servicecode: AmazonCloudFront
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.085 per GB - United States (US) data transfer out"
+  "AmazonCloudFront::US-Requests-HTTPS-Proxy":
+    on_demand_rate: 0.0000120000
+    pricing_unit: Requests
+    product_name: "Amazon CloudFront"
+    operation: "GET"
+    region: "us-east-1"
+    servicecode: AmazonCloudFront
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.0120 per 1,000 HTTPS Requests - United States (US)"
+
+  # ---------------- ELB (ALB) ----------------
+  "AWSELB::LoadBalancerUsage":
+    on_demand_rate: 0.0225000000
+    pricing_unit: Hrs
+    product_name: "Elastic Load Balancing"
+    operation: "LoadBalancing:Application"
+    region: us-east-1
+    servicecode: AWSELB
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.0225 per Application LoadBalancer-hour (or partial hour)"
+  "AWSELB::LCUUsage":
+    on_demand_rate: 0.0080000000
+    pricing_unit: LCU-Hrs
+    product_name: "Elastic Load Balancing"
+    operation: "LoadBalancing:Application"
+    region: us-east-1
+    servicecode: AWSELB
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.008 per used Application load balancer capacity unit-hour (or partial hour)"
+
+  # ---------------- S3 ----------------
+  "AmazonS3::TimedStorage-ByteHrs":
+    on_demand_rate: 0.0230000000
+    pricing_unit: GB-Mo
+    product_name: "Amazon Simple Storage Service"
+    operation: "StandardStorage"
+    region: us-east-1
+    servicecode: AmazonS3
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.023 per GB - first 50 TB / month of storage used"
+  "AmazonS3::Requests-Tier1":
+    on_demand_rate: 0.0000050000
+    pricing_unit: Requests
+    product_name: "Amazon Simple Storage Service"
+    operation: "PutObject"
+    region: us-east-1
+    servicecode: AmazonS3
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.005 per 1,000 PUT, COPY, POST, or LIST requests"
+  "AmazonS3::Requests-Tier2":
+    on_demand_rate: 0.0000004000
+    pricing_unit: Requests
+    product_name: "Amazon Simple Storage Service"
+    operation: "GetObject"
+    region: us-east-1
+    servicecode: AmazonS3
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.0004 per 1,000 GET and all other requests"
+
+  # ---------------- RDS ----------------
+  "AmazonRDS::InstanceUsage:db.r5.xlarge":
+    on_demand_rate: 0.5000000000
+    pricing_unit: Hrs
+    product_name: "Amazon Relational Database Service"
+    operation: "CreateDBInstance:0016"
+    region: us-east-1
+    servicecode: AmazonRDS
+    sp_eligible: false
+    ri_eligible: true
+    edp_eligible: true
+    instance_type: db.r5.xlarge
+    description: "USD 0.5 per db.r5.xlarge Multi-AZ instance hour (or partial hour) running MySQL"
+  "AmazonRDS::RDS:GP2-Storage":
+    on_demand_rate: 0.1150000000
+    pricing_unit: GB-Mo
+    product_name: "Amazon Relational Database Service"
+    operation: "CreateDBInstance"
+    region: us-east-1
+    servicecode: AmazonRDS
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.115 per GB-month of provisioned gp2 storage running MySQL"
+
+  # ---------------- ElastiCache ----------------
+  "AmazonElastiCache::NodeUsage:cache.r6g.large":
+    on_demand_rate: 0.2060000000
+    pricing_unit: Hrs
+    product_name: "Amazon ElastiCache"
+    operation: "CreateCacheCluster:0002"
+    region: us-east-1
+    servicecode: AmazonElastiCache
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    instance_type: cache.r6g.large
+    description: "$0.206 per Redis cache.r6g.large node hour (or partial hour)"
+
+  # ---------------- CloudWatch / VPC 杂项（企业 IT） ----------------
+  "AmazonCloudWatch::CW:MetricMonitorUsage":
+    on_demand_rate: 0.3000000000
+    pricing_unit: Metrics
+    product_name: "AmazonCloudWatch"
+    operation: "MetricStorage"
+    region: us-east-1
+    servicecode: AmazonCloudWatch
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.30 per metric-month for the first 10,000 metrics - US East (Northern Virginia)"
+  "AmazonVPC::VpcEndpoint-Hours":
+    on_demand_rate: 0.0100000000
+    pricing_unit: Hrs
+    product_name: "Amazon Virtual Private Cloud"
+    operation: "VpcEndpoint"
+    region: us-east-1
+    servicecode: AmazonVPC
+    sp_eligible: false
+    ri_eligible: false
+    edp_eligible: true
+    description: "$0.01 per VPC Endpoint hour in US East (Northern Virginia)"

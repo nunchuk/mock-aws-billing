@@ -1,0 +1,65 @@
+# 场景：企业 IT / 混合型
+# 特征：稳态负载；RI 覆盖数据库、SP 覆盖 compute；RIFee 月初一次性；EDP + Business Support。
+name: enterprise_it
+display_name: "企业 IT / 混合型"
+description: >
+  EC2+EBS+RDS+VPC+CloudWatch 为主的企业稳态架构。
+  RDS 有 Reserved Instance（RIFee 月初一次性 + DiscountedUsage），
+  EC2 有 Savings Plan，全账单 EDP 折扣，Business Support。
+
+service_mix:
+  - product_code: AmazonEC2
+    weight: 0.46
+    usage_types:
+      - { usage_type: "BoxUsage:m5.xlarge",     weight: 0.35, temporal: flat }
+      - { usage_type: "BoxUsage:r5.2xlarge",    weight: 0.30, temporal: flat }
+      - { usage_type: "EBS:VolumeUsage.gp3",    weight: 0.18, temporal: flat }
+      - { usage_type: "EBS:SnapshotUsage",      weight: 0.09, temporal: growth }
+      - { usage_type: "NatGateway-Hours",       weight: 0.08, temporal: flat }
+  - product_code: AmazonRDS
+    weight: 0.28
+    usage_types:
+      - { usage_type: "InstanceUsage:db.r5.xlarge", weight: 0.75, temporal: flat }
+      - { usage_type: "RDS:GP2-Storage",            weight: 0.25, temporal: growth }
+  - product_code: AmazonS3
+    weight: 0.12
+    usage_types:
+      - { usage_type: "TimedStorage-ByteHrs", weight: 0.80, temporal: growth }
+      - { usage_type: "Requests-Tier1",       weight: 0.20, temporal: flat }
+  - product_code: AmazonCloudWatch
+    weight: 0.08
+    usage_types:
+      - { usage_type: "CW:MetricMonitorUsage", weight: 1.0, temporal: flat }
+  - product_code: AmazonVPC
+    weight: 0.06
+    usage_types:
+      - { usage_type: "VpcEndpoint-Hours", weight: 1.0, temporal: flat }
+
+commitments:
+  savings_plans:
+    enabled: true
+    coverage: 0.35
+    discount_vs_ondemand: 0.28
+  reserved_instances:
+    enabled: true
+    coverage: 0.60              # 60% 的 ri_eligible usage（RDS 实例）被 RI 覆盖
+    effective_discount: 0.32    # RI 有效费率比 OD 低 32%
+    upfront_ratio: 0.5          # Partial Upfront：50% 摊销走 upfront，50% 走月度 recurring（RIFee 月初一次性行）
+
+discounts:
+  edp:
+    enabled: true
+    rate: 0.08
+
+support:
+  plan: Business
+
+tax:
+  enabled: false
+
+accounts:
+  linked_accounts:
+    - { id_suffix: 1, weight: 0.40, env_tag: prod }
+    - { id_suffix: 2, weight: 0.25, env_tag: prod }
+    - { id_suffix: 3, weight: 0.20, env_tag: staging }
+    - { id_suffix: 4, weight: 0.15, env_tag: dev }
